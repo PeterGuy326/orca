@@ -14,13 +14,16 @@ export type OrcaUninstallStep =
   | 'background-service'
   | 'hook-scripts'
   | 'ssh-hosts'
+  | 'terminal-daemon'
 
 export const ORCA_UNINSTALL_STEPS: readonly OrcaUninstallStep[] = [
   'agent-hooks',
   'cli-command',
   'background-service',
   'hook-scripts',
-  'ssh-hosts'
+  'ssh-hosts',
+  // Last, so no other step depends on it; it ends the user's open terminals.
+  'terminal-daemon'
 ]
 
 /**
@@ -52,8 +55,6 @@ export type OrcaUninstallHostEntry = {
   connected: boolean
   state: OrcaUninstallEntryState
   detail: string | null
-  /** Run on the host by hand when it can't be reached. */
-  manualCommand: string | null
 }
 
 export type OrcaUninstallSimpleEntry = {
@@ -61,16 +62,22 @@ export type OrcaUninstallSimpleEntry = {
   location: string
   state: OrcaUninstallEntryState
   detail: string | null
+  /** Internal, not rendered: the directory the background service units were found in when planned. */
+  unitDirectory?: string
 }
 
 /** What would change, and after a step runs, what did. Steps with nothing to do are null or empty. */
 export type OrcaUninstallPlan = {
+  /** Main retains the approved daemon identities for this preview. */
+  readonly planId?: string
   installKind: OrcaUninstallInstallKind
   agents: OrcaUninstallAgentEntry[]
   cliCommand: (OrcaUninstallSimpleEntry & { commandName: string }) | null
   backgroundService: OrcaUninstallSimpleEntry | null
   hookScripts: OrcaUninstallSimpleEntry | null
   hosts: OrcaUninstallHostEntry[]
+  /** This machine's terminal daemon, present only while one is running; stopping it ends open terminals. */
+  terminalDaemon: OrcaUninstallSimpleEntry | null
   /** Set when another Orca build (stable, RC or dev) still uses the shared hooks. */
   otherOrcaBuildName: string | null
   /** The app bundle, AppImage or install folder to reveal, when there is one. */
@@ -78,6 +85,10 @@ export type OrcaUninstallPlan = {
   /** The command that deletes the app when the OS needs one (Homebrew, apt, dnf). */
   removeAppCommand: string | null
 }
+
+export type OrcaUninstallCommitPlanResult =
+  | { status: 'committed'; plan: OrcaUninstallPlan }
+  | { status: 'reconfirm'; plan: OrcaUninstallPlan }
 
 export type OrcaUninstallRunStepArgs = {
   step: OrcaUninstallStep

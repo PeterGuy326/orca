@@ -1,5 +1,5 @@
 import { useDeferredValue, useMemo } from 'react'
-import { useShallow } from 'zustand/react/shallow'
+import { useShallow } from '@/store/shallow'
 import { useAppStore } from '@/store/index'
 import {
   buildOpenTabSearchEntries,
@@ -12,7 +12,7 @@ import {
   searchOpenTabCandidates,
   type OpenTabSearchResult
 } from './open-tab-search'
-import { usePaletteSearchEvaluationContext } from '@/hooks/use-palette-search-evaluation-context'
+import { usePaletteSearchEvaluationContext } from '@/lib/workspace/search/palette/use-palette-search-evaluation-context'
 import { useUiLanguageRevision } from '@/i18n/use-ui-language-revision'
 import { useWorktreeStructuredChatTabNames } from '@/runtime/native-chat/naming/structured-chat-name-observation'
 import { useTranslate } from '@/i18n/use-translate'
@@ -70,9 +70,9 @@ export function useOpenTabSearch({
   const entries = useMemo(
     () =>
       state && agentState
-        ? buildOpenTabSearchEntries(state, agentState, chatNames, excludedTabId)
+        ? buildOpenTabSearchEntries(state, agentState, chatNames, excludedTabId, t)
         : null,
-    [agentState, chatNames, excludedTabId, state]
+    [agentState, chatNames, excludedTabId, state, t]
   )
   const deferredQuery = useDeferredValue(query)
   const evaluationSnapshot = useMemo(

@@ -1,55 +1,41 @@
-import { describe, expect, it } from 'vitest'
-import { agentSessionRecordFixture } from '../../../../shared/agent-session/lifecycle/records/agent-session-record.test-fixture'
-import type { AgentSessionProviderHandleLink } from '../../../../shared/agent-session/lifecycle/provider-handles/agent-session-provider-handle'
-import { activeProviderContext } from '../../../../shared/agent-session/conversation-context/agent-session-provider-context'
-import { recordAgentSessionProviderHandle } from './agent-session-provider-handle-transition'
+import { expect, it } from 'vitest'
+import type { AgentSessionRecord } from '../../../../shared/agent-session/lifecycle/agent-session-record'
+import {
+  MAX_AGENT_SESSION_PROVIDER_HANDLE_LINKS,
+  appendAgentSessionProviderHandleLink,
+  type AgentSessionProviderHandleLink
+} from '../../../../shared/agent-session/lifecycle/provider-handles/agent-session-provider-handle'
 import { claudeProviderHandle } from '../../../../shared/agent-session/lifecycle/provider-handles/agent-session-provider-handle-encoding'
+import { recordAgentSessionProviderHandle } from './agent-session-provider-handle-transition'
 
-function resumedLink(fence: number): AgentSessionProviderHandleLink {
+function link(fence: number): AgentSessionProviderHandleLink {
   return {
-    linkId: 'link-2',
-    handle: claudeProviderHandle('provider-session-alpha-1', 'leaf-2'),
-    origin: 'resumed',
+    linkId: `link-${fence}`,
+    handle: claudeProviderHandle('conversation', fence === 0 ? null : `leaf-${fence}`),
+    origin: fence === 0 ? 'created' : 'resumed',
     mintedAtFence: fence,
-    observedAt: 4_000
+    observedAt: fence
   }
 }
 
-describe('recordAgentSessionProviderHandle', () => {
-  it('rejects delayed old-child proof and records fresh creation behind the clear boundary', () => {
-    const previous = agentSessionRecordFixture()
-    const record = {
-      ...previous,
-      providerHandleChain: [],
-      lease: { ...previous.lease, runtimeFence: 8 },
-      providerContextBoundary: { operationId: 'clear', afterFence: 7, clearedAt: 4500 }
-    }
-    expect(() =>
-      recordAgentSessionProviderHandle({
-        record,
-        fence: 7,
-        link: resumedLink(7),
-        now: 5000
-      })
-    ).toThrow('agent_session_stale_fence')
-    expect(activeProviderContext(record).head).toBeNull()
-    const fresh = recordAgentSessionProviderHandle({
-      record,
-      fence: 8,
-      now: 5000,
-      link: {
-        linkId: 'fresh',
-        origin: 'created',
-        mintedAtFence: 8,
-        observedAt: 5000,
-        handle: claudeProviderHandle('fresh-context', null)
-      }
-    })
-    expect(fresh.providerHandleChain).toHaveLength(1)
-    expect(activeProviderContext(fresh).head).toMatchObject({
-      linkId: 'fresh',
-      origin: 'created'
-    })
-    expect(fresh.providerHandleChain[0]?.replaces).toBeUndefined()
-  })
+it('records the handle of a start whose chat already filled its chain with restarts', () => {
+  let providerHandleChain: AgentSessionProviderHandleLink[] = []
+  for (let fence = 0; fence < MAX_AGENT_SESSION_PROVIDER_HANDLE_LINKS; fence += 1) {
+    providerHandleChain = appendAgentSessionProviderHandleLink(providerHandleChain, link(fence))
+  }
+  const fence = MAX_AGENT_SESSION_PROVIDER_HANDLE_LINKS
+  // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: only the fields the transition reads matter here.
+  const record = {
+    provider: 'claude',
+    providerHandleChain,
+    lease: { runtimeFence: fence, claimStatus: 'live', provenHandleLinkId: null }
+  } as unknown as AgentSessionRecord
+
+  const next = recordAgentSessionProviderHandle({ record, fence, link: link(fence), now: 7 })
+
+  expect(next.providerHandleChain).toHaveLength(MAX_AGENT_SESSION_PROVIDER_HANDLE_LINKS)
+  expect(next.providerHandleChain.at(-1)?.linkId).toBe(`link-${fence}`)
+  // The lease proves the new head, so the start is ready to take the queued messages.
+  expect(next.lease.provenHandleLinkId).toBe(`link-${fence}`)
+  expect(next.providerHandleChain[0]?.linkId).toBe('link-0')
 })

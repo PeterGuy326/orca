@@ -13,10 +13,12 @@ import {
   PER_REPO_FETCH_LIMIT,
   getTaskPagePerRepoLimit
 } from '../../../../src/shared/work-items/work-item-pagination'
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useState } from 'react'
+import type { RepoSummary } from '../mobile-tasks-provider-detail-types'
 import type { TaskItem } from '../mobile-tasks-project-workspace-types'
 import { buildPartialRepositoryNotice } from '../repositories/mobile-tasks-repository-presentation'
 import { linearAccountConnect } from './mobile-task-list-operations'
+import { TrackerAccountDestinationError, trackerAccountWriteClient } from './tracker-account-host'
 
 function hasRepoWithFullPage(
   page: readonly Extract<TaskItem, { provider: 'github' }>[],
@@ -39,11 +41,13 @@ export function useMobileTasksTaskPaginationActions(model: TaskListLoadingModel)
     clientRef,
     connState,
     fetchGitHubItemsPage,
-    githubCurrentPage,
+    firstPageIncompleteRepoIds,
     githubPages,
     githubPaginationLoading,
     githubCountedTotalPages,
+    hostCapabilities,
     hostId,
+    linearAccountBindingRef,
     linearApiKeyDraft,
     linearConnectState,
     loadGenerationRef,
@@ -53,9 +57,7 @@ export function useMobileTasksTaskPaginationActions(model: TaskListLoadingModel)
     revalidating,
     selectedHostedRepos,
     setError,
-    setGithubCurrentPage,
     setGithubCountedTotalPages,
-    setGithubLoadingTargetPage,
     setGithubPages,
     setGithubPaginationLoading,
     setItems,
@@ -79,14 +81,31 @@ export function useMobileTasksTaskPaginationActions(model: TaskListLoadingModel)
     if (!apiKey || linearConnectState === 'connecting') {
       return
     }
+    const binding = linearAccountBindingRef.current
+    const isCurrent = () =>
+      linearAccountBindingRef.current === binding && clientRef.current === client
     setLinearConnectState('connecting')
     setLinearConnectError('')
     try {
-      const reply = await linearAccountConnect.request(client, { apiKey })
+      const target = await trackerAccountWriteClient(linearAccountBindingRef, client, {
+        pairedHostId: hostId,
+        hostCapabilities
+      })
+      if (!isCurrent()) {
+        return
+      }
+      const reply = await linearAccountConnect.request(target, { apiKey })
+      if (!isCurrent()) {
+        return
+      }
       const result = linearAccountConnect.interpret(reply)
       if (result.ok === false) {
-        throw new Error(result.error ?? 'Failed to connect Linear')
+        throw new Error(
+          result.error ??
+            translate('tasks.listErrors.connectLinearFailed', 'Failed to connect Linear')
+        )
       }
+      linearAccountBindingRef.current = null
       setLinearApiKeyDraft('')
       setLinearConnectState('idle')
       setShowLinearConnect(false)
@@ -98,17 +117,37 @@ export function useMobileTasksTaskPaginationActions(model: TaskListLoadingModel)
       setProvider('linear')
       await loadLinearContext()
     } catch (err) {
+      if (!isCurrent()) {
+        return
+      }
+      if (err instanceof TrackerAccountDestinationError && err.requiresReopen) {
+        linearAccountBindingRef.current = null
+        setLinearApiKeyDraft('')
+        setLinearConnectState('idle')
+        setLinearConnectError('')
+        setShowLinearConnect(false)
+        setError(err.message)
+        return
+      }
       setLinearConnectState('error')
-      setLinearConnectError(err instanceof Error ? err.message : 'Connection failed')
+      setLinearConnectError(
+        err instanceof Error
+          ? err.message
+          : translate('tasks.workspaceSshGate.connectionFailed', 'Connection failed')
+      )
     }
   }, [
     client,
+    clientRef,
     connState,
+    hostCapabilities,
     hostId,
+    linearAccountBindingRef,
     linearApiKeyDraft,
     linearConnectState,
     loadLinearContext,
     queryClient,
+    setError,
     taskUiReady
   ])
 
@@ -120,8 +159,9 @@ export function useMobileTasksTaskPaginationActions(model: TaskListLoadingModel)
         return next
       })
       try {
-        // Use authoritative refresh so retries reset rows, errors, counts and pagination together.
-        await loadTasks({ silent: true })
+        // Use authoritative refresh so retries reset rows, errors, counts and pagination together,
+        // while scoping WSL wake permission only to the repo whose banner the user retried.
+        await loadTasks({ silent: true, wakeWslDistro: { repoPath } })
       } finally {
         setRetryingGithubSourceRepoPaths((current) => {
           const next = new Set(current)
@@ -153,31 +193,32 @@ export function useMobileTasksTaskPaginationActions(model: TaskListLoadingModel)
     (provenPageLimit === null || githubPages.length < provenPageLimit) &&
     hasRepoWithFullPage(githubPages.at(-1) ?? [], githubPerRepoLimit)
   // Pages kept or left from another filter stand in while a list loads; paging from them would mix old and new rows.
+  // The end of this read, whatever the count said; Refresh starts a new read.
+  const [stoppedAt, setStoppedAt] = useState<{ generation: number; page: number } | null>(null)
+  const nextPageStopped =
+    stoppedAt?.generation === loadGenerationRef.current && stoppedAt.page <= githubPages.length
+  // Page offsets depend on the repo count, so a retry must repeat the original request's repos.
+  const [incompletePage, setIncompletePage] = useState<{
+    generation: number
+    page: number
+    repos: RepoSummary[]
+  } | null>(null)
+  const retryRepos =
+    !nextPageStopped &&
+    incompletePage?.generation === loadGenerationRef.current &&
+    incompletePage.page === githubPages.length
+      ? incompletePage.repos
+      : null
+  const githubCanRetryPage = !revalidating && !loading && retryRepos !== null
   const githubCanShowPagination =
     !revalidating &&
     !loading &&
+    !nextPageStopped &&
+    retryRepos === null &&
     (githubTotalPages > 1 || (githubPages.length > 0 && githubCanLoadUncountedNextPage))
-  const githubPagePickerPages = useMemo(() => {
-    const visible = new Set<number>()
-    const availablePages = Math.min(
-      githubTotalPages + (githubCanLoadUncountedNextPage ? 1 : 0),
-      githubPages.length + (githubCanLoadUncountedNextPage ? 1 : 0)
-    )
-    for (let index = 0; index < availablePages; index += 1) {
-      visible.add(index)
-    }
-    for (
-      let index = Math.max(0, githubCurrentPage - 2);
-      index <= Math.min(availablePages - 1, githubCurrentPage + 2);
-      index += 1
-    ) {
-      visible.add(index)
-    }
-    return [...visible].sort((a, b) => a - b)
-  }, [githubCanLoadUncountedNextPage, githubCurrentPage, githubTotalPages])
-
   const handleGitHubPageChange = useCallback(
-    async (targetPage: number): Promise<void> => {
+    async (targetPage: number, retry = false): Promise<void> => {
+      const requestRepos = retryRepos ?? selectedHostedRepos
       if (
         !client ||
         !tasksSupported ||
@@ -185,37 +226,48 @@ export function useMobileTasksTaskPaginationActions(model: TaskListLoadingModel)
         githubPaginationLoading ||
         revalidating ||
         loading ||
-        selectedHostedRepos.length === 0
+        requestRepos.length === 0 ||
+        retry !== (retryRepos !== null)
       ) {
         return
       }
-      if (targetPage > githubPages.length) {
-        return
-      }
-      if (targetPage < githubPages.length) {
-        setGithubCurrentPage(targetPage)
-        setItems(githubPages[targetPage] ?? [])
+      // Pages only append: the list shows every page read so far and asks for the next at its end.
+      if (targetPage !== githubPages.length) {
         return
       }
       // Any list reload supersedes this page; its rows must not enter the new selection/query/provider.
       const generation = loadGenerationRef.current
       const isCurrent = () =>
         loadGenerationRef.current === generation && clientRef.current === client
+      const holdPageForRetry = () =>
+        setIncompletePage({ generation, page: targetPage, repos: requestRepos })
       setError('')
       setGithubPaginationLoading(true)
-      setGithubLoadingTargetPage(targetPage)
       try {
-        const page = await fetchGitHubItemsPage(client, selectedHostedRepos, targetPage, isCurrent)
+        const page = await fetchGitHubItemsPage(client, requestRepos, targetPage, isCurrent, {
+          wakeWslDistro: retry
+        })
         if (!isCurrent()) {
           return
+        }
+        // A repo already missing rows on page one must not stall the rest.
+        const newlyIncompleteRepoIds = page.incompleteRepoIds.filter(
+          (repoId) => !firstPageIncompleteRepoIds.includes(repoId)
+        )
+        const incomplete = newlyIncompleteRepoIds.length > 0
+        if (incomplete) {
+          holdPageForRetry()
         }
         if (page.items.length === 0) {
           const emptyPage = {
             target: targetPage,
-            failedCount: page.failedCount,
+            failedCount: page.failedRepoIds.length,
             errorTypes: page.errorTypes
           }
           const { reason } = resolveEmptyPageOutcome({ ...emptyPage, countedTotalPages: null })
+          if (!incomplete) {
+            setStoppedAt({ generation, page: targetPage })
+          }
           if (reason === 'window-unreachable') {
             setError(
               translate(
@@ -240,53 +292,76 @@ export function useMobileTasksTaskPaginationActions(model: TaskListLoadingModel)
               )
             )
           } else {
-            setError(
-              translate('tasks.pagination.noMoreResults', 'No more results on page {{page}}.', {
-                page: targetPage + 1
-              })
-            )
+            // Scrolling past the last page is the end of the list, not a failure.
             setGithubCountedTotalPages((previous) => applyEmptyPageClamp(previous, emptyPage))
           }
           return
         }
-        if (page.failedCount > 0) {
-          setError(buildPartialRepositoryNotice(page.failedCount, selectedHostedRepos.length))
+        const failedCount = new Set([...page.failedRepoIds, ...newlyIncompleteRepoIds]).size
+        if (failedCount > 0) {
+          setError(buildPartialRepositoryNotice(failedCount, requestRepos.length))
         }
-        setGithubPages([...githubPages, page.items])
-        setGithubCurrentPage(targetPage)
-        setItems(page.items)
+        if (!incomplete) {
+          // Pages stay as read so a full page still asks for the next; only the rows drop repeats.
+          setGithubPages([...githubPages, page.items])
+        }
+        // Shown rows carry edits made since their page loaded, so they win over the stored pages.
+        setItems((current) => {
+          const seen = new Set(current.map((item) => item.key))
+          return [
+            ...current,
+            ...page.items.filter((item) => {
+              if (seen.has(item.key)) {
+                return false
+              }
+              seen.add(item.key)
+              return true
+            })
+          ]
+        })
       } catch (err) {
         if (isCurrent()) {
-          setError(err instanceof Error ? err.message : 'Failed to load more GitHub tasks')
+          holdPageForRetry()
+          setError(
+            err instanceof Error
+              ? err.message
+              : translate(
+                  'tasks.listErrors.loadMoreGitHubTasksFailed',
+                  'Failed to load more GitHub tasks'
+                )
+          )
         }
       } finally {
         setGithubPaginationLoading(false)
-        setGithubLoadingTargetPage(null)
       }
     },
     [
       client,
       clientRef,
       fetchGitHubItemsPage,
+      firstPageIncompleteRepoIds,
       githubPages,
       githubPaginationLoading,
       loadGenerationRef,
       loading,
+      retryRepos,
       revalidating,
       selectedHostedRepos,
       setGithubCountedTotalPages,
       tasksSupported
     ]
   )
-  return Object.assign(model, {
+  return {
+    ...model,
     connectLinearAccount,
     retryGitHubIssueSourceFetch,
     githubTotalPages,
     githubCanLoadUncountedNextPage,
     githubCanShowPagination,
-    githubPagePickerPages,
-    handleGitHubPageChange
-  })
+    githubCanRetryPage,
+    handleGitHubPageChange,
+    retryGitHubPage: () => handleGitHubPageChange(githubPages.length, true)
+  }
 }
 
 export type TaskPaginationActionsModel = ReturnType<typeof useMobileTasksTaskPaginationActions>

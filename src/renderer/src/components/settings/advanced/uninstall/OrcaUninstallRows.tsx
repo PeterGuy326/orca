@@ -1,5 +1,5 @@
 import type React from 'react'
-import { Folder, Server, Terminal } from 'lucide-react'
+import { Folder, Server, SquareTerminal, Terminal } from 'lucide-react'
 import { Trans } from 'react-i18next'
 import type {
   OrcaUninstallAgentEntry,
@@ -216,7 +216,8 @@ function SimpleStepRow({
   entry,
   icon,
   label,
-  mono
+  mono,
+  meta
 }: {
   model: RowsModel
   step: OrcaUninstallStep
@@ -224,12 +225,16 @@ function SimpleStepRow({
   icon: React.ReactNode
   label: React.ReactNode
   mono: boolean
+  /** Shown before the run instead of the entry's location. */
+  meta?: string
 }): React.JSX.Element | null {
   const t = useTranslate()
   if (!entry) {
     return null
   }
-  const showRetry = model.phase === 'done' && entry.state === 'error' && !isStepBusy(model, step)
+  const verifyDaemon = step === 'terminal-daemon' && entry.state === 'needs-user'
+  const showRetry =
+    model.phase === 'done' && (entry.state === 'error' || verifyDaemon) && !isStepBusy(model, step)
   return (
     <SimpleRow
       icon={icon}
@@ -238,14 +243,18 @@ function SimpleStepRow({
         <span className="flex items-center gap-2 justify-self-end">
           {showRetry ? (
             <Button variant="outline" size="xs" onClick={() => model.retry({ step })}>
-              {t('settings.uninstall.retry', 'Retry')}
+              {verifyDaemon
+                ? t('settings.uninstall.tryAgain', 'Try again')
+                : t('settings.uninstall.retry', 'Retry')}
             </Button>
           ) : null}
           <RowSlot
             model={model}
             step={step}
             detail={entry.detail}
-            meta={<span className={cn('break-all', mono && 'font-mono')}>{entry.location}</span>}
+            meta={
+              <span className={cn('break-all', mono && 'font-mono')}>{meta ?? entry.location}</span>
+            }
           />
         </span>
       }
@@ -288,7 +297,35 @@ export function OrcaUninstallRows({ model }: { model: RowsModel }): React.JSX.El
         step="background-service"
         entry={plan.backgroundService}
         icon={<Server className="size-3.5" />}
-        label={t('settings.uninstall.rows.service', 'Background service')}
+        label={
+          <Trans
+            i18n={i18n}
+            defaults={t('settings.uninstall.rows.service', '<cmd>orca serve</cmd> server')}
+            components={{ cmd: <code className="font-mono text-xs" /> }}
+          />
+        }
+        mono={false}
+      />
+      <SimpleStepRow
+        model={model}
+        step="terminal-daemon"
+        entry={plan.terminalDaemon}
+        icon={<SquareTerminal className="size-3.5" />}
+        label={
+          <>
+            {t('settings.uninstall.rows.terminalDaemon', 'Terminal background process')}
+            {plan.terminalDaemon?.state === 'needs-user' ? (
+              <span className="block text-xs text-muted-foreground">
+                {plan.terminalDaemon.detail}
+              </span>
+            ) : null}
+          </>
+        }
+        meta={
+          plan.terminalDaemon?.state === 'needs-user'
+            ? ''
+            : t('settings.uninstall.closesTerminals', 'Open terminals will close.')
+        }
         mono={false}
       />
     </>

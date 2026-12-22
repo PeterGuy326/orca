@@ -11,39 +11,16 @@ import {
   resolveWslRepoWorktreeBasePath
 } from '../../../../shared/file-access/wsl-paths'
 import { splitWorktreeId } from '../../../../shared/worktree/id'
-import {
-  containsEmoji,
-  replaceKnownEmojiWithShortcodes,
-  setEmojiShortcodeDatasetLoader
-} from '../../../../shared/text/emoji-shortcode-catalog'
-import { requireEmojiShortcodeDataset } from './deferred-emoji-shortcode-dataset'
 import { getWslHome, getWslHomeAsync } from '../../../wsl/discovery/distro-catalog'
 import { parseWslPath } from '../../../wsl/filesystem/unc-path-access'
 
-setEmojiShortcodeDatasetLoader(requireEmojiShortcodeDataset)
-
 type WorktreeBasePathRepo = Pick<Repo, 'path' | 'worktreeBasePath'>
 
-export function sanitizeWorktreeName(input: string): string {
-  // Preserve Unicode letters/numbers: Git permits them and workspace names must support users' languages.
-  const sanitized = replaceKnownEmojiWithShortcodes(input)
-    .trim()
-    .replace(/[^\p{L}\p{N}._-]+/gu, '-')
-    .replace(/-+/g, '-')
-    // Git rejects internal .. even after path separators are slugified.
-    .replace(/\.{2,}/g, '.')
-    .replace(/^[.-]+|[.-]+$/g, '')
-
-  if (!sanitized && containsEmoji(input)) {
-    return 'workspace'
-  }
-
-  if (!sanitized || sanitized === '.' || sanitized === '..') {
-    throw new Error('Invalid worktree name')
-  }
-
-  return sanitized
-}
+export {
+  getWorktreeNameGitPlatform,
+  sanitizeWorktreeName,
+  sanitizeWorktreeBranchName
+} from './worktree-name-sanitization'
 
 export function ensurePathWithinWorkspace(targetPath: string, workspaceDir: string): string {
   const resolvedWorkspaceDir = resolve(workspaceDir)
@@ -90,12 +67,13 @@ function computeWorktreePathFromWorkspaceRoot(
 export async function computeWorktreePathAsync(
   sanitizedName: string,
   repoPath: string,
-  settings: WorktreePathSettings
+  settings: WorktreePathSettings,
+  readHome: (distro: string) => Promise<string | null> = getWslHomeAsync
 ): Promise<string> {
   return computeWorktreePathFromWorkspaceRoot(
     sanitizedName,
     repoPath,
-    await computeWorkspaceRootAsync(repoPath, settings),
+    await computeWorkspaceRootAsync(repoPath, settings, readHome),
     settings.nestWorkspaces
   )
 }
@@ -103,13 +81,14 @@ export async function computeWorktreePathAsync(
 /** Async WSL home probes avoid blocking main; synchronous callers retain the matching resolver below. */
 export async function computeWorkspaceRootAsync(
   repoPath: string,
-  settings: { workspaceDir: string; wslMirrorDistro?: string }
+  settings: { workspaceDir: string; wslMirrorDistro?: string },
+  readHome: (distro: string) => Promise<string | null> = getWslHomeAsync
 ): Promise<string> {
   const distro = mirrorDistroForWorkspaceRoot(repoPath, settings)
   return workspaceRootForMirrorHome(
     repoPath,
     settings.workspaceDir,
-    distro ? await getWslHomeAsync(distro) : null
+    distro ? await readHome(distro) : null
   )
 }
 
@@ -122,18 +101,24 @@ export async function computeWorkspaceRootWithin(
   settings: { workspaceDir: string; wslMirrorDistro?: string },
   deadlineMs: number,
   // Injected by main so this shared module stays free of main-only gate imports.
-  readHome: (distro: string) => Promise<string | null> = getWslHomeAsync
+  readHome: (distro: string) => Promise<string | null> = getWslHomeAsync,
+  onDeadline?: () => void
 ): Promise<string> {
   const distro = mirrorDistroForWorkspaceRoot(repoPath, settings)
   if (!distro) {
     return workspaceRootForMirrorHome(repoPath, settings.workspaceDir, null)
   }
+  const deadlineToken = Symbol('deadline')
   let timer: ReturnType<typeof setTimeout> | undefined
-  const deadline = new Promise<null>((resolve) => {
-    timer = setTimeout(() => resolve(null), deadlineMs)
+  const deadline = new Promise<typeof deadlineToken>((resolve) => {
+    timer = setTimeout(() => resolve(deadlineToken), deadlineMs)
   })
   try {
     const home = await Promise.race([readHome(distro), deadline])
+    if (home === deadlineToken) {
+      onDeadline?.()
+      return workspaceRootForMirrorHome(repoPath, settings.workspaceDir, null)
+    }
     return workspaceRootForMirrorHome(repoPath, settings.workspaceDir, home)
   } finally {
     clearTimeout(timer)
